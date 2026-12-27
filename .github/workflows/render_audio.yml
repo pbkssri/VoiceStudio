@@ -47,6 +47,7 @@ jobs:
           OMNIVOICE_API_KEY: "ci-local-render-key"
           VOICESTUDIO_MODEL: "omnivoice"
           VOICESTUDIO_VOICE: "default"
+          VOICESTUDIO_ACCEPT_MODEL_LICENSES: "true"
         run: |
           python scripts/batch_render.py
 
