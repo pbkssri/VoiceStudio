@@ -13,6 +13,7 @@ HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 # Lightweight CPU-friendly engine ("omnivoice" or "kittentts")
 TTS_MODEL = os.environ.get("VOICESTUDIO_MODEL", "omnivoice")
 TTS_VOICE = os.environ.get("VOICESTUDIO_VOICE", "default")
+ACCEPT_LICENSES = os.environ.get("VOICESTUDIO_ACCEPT_MODEL_LICENSES", "false").lower() == "true"
 MAX_CHARS = 3800  # Safe margin below the 4,096-character endpoint cap
 
 
@@ -30,17 +31,55 @@ def wait_for_server(timeout_s: int = 300) -> None:
     raise RuntimeError(f"VoiceStudio server did not become ready within {timeout_s}s.")
 
 
-def ensure_model_installed(model_id: str) -> None:
+def resolve_repo_id(model_id: str) -> str:
+    if "/" in model_id:
+        return model_id
     r = requests.get(f"{BASE_URL}/engines", headers=HEADERS, timeout=15)
     if r.status_code == 200:
+        data = r.json()
         print(f"Available engines response: {r.text[:300]}")
+        tts_info = data.get("tts", {})
+        if tts_info.get("active") == model_id and tts_info.get("active_model"):
+            return tts_info["active_model"]
+        for backend in tts_info.get("backends", []):
+            if backend.get("id") == model_id and backend.get("model_id"):
+                return backend["model_id"]
+    if model_id.lower() == "omnivoice":
+        return "k2-fsa/OmniVoice"
+    return model_id
+
+
+def accept_model_licenses(models: list[dict]) -> None:
+    for entry in models:
+        repo_id = entry.get("repo_id")
+        fingerprint = entry.get("fingerprint")
+        if not repo_id or not fingerprint:
+            print(f"Skipping incomplete license entry: {entry}")
+            continue
+        resp = requests.post(
+            f"{BASE_URL}/models/licenses/accept",
+            headers=HEADERS,
+            json={
+                "repo_id": repo_id,
+                "fingerprint": fingerprint,
+                "accepted": True,
+            },
+            timeout=30,
+        )
+        print(f"License accept ({repo_id}): {resp.status_code} {resp.text[:300]}")
+        resp.raise_for_status()
+
+
+def ensure_model_installed(model_id: str) -> None:
+    repo_id = resolve_repo_id(model_id)
+    print(f"Installing/verifying model repo_id: {repo_id}")
     install_resp = requests.post(
         f"{BASE_URL}/models/install",
         headers=HEADERS,
-        json={"model": model_id},
+        json={"repo_id": repo_id},
         timeout=600,
     )
-    print(f"Model install status ({model_id}): {install_resp.status_code} {install_resp.text[:300]}")
+    print(f"Model install status ({repo_id}): {install_resp.status_code} {install_resp.text[:300]}")
 
 
 def chunk_text(text: str, max_chars: int = MAX_CHARS) -> list[str]:
@@ -72,17 +111,39 @@ def chunk_text(text: str, max_chars: int = MAX_CHARS) -> list[str]:
 
 
 def render_chunk(text_chunk: str, out_mp3: str) -> None:
+    payload = {
+        "model": TTS_MODEL,
+        "voice": TTS_VOICE,
+        "input": text_chunk,
+        "response_format": "mp3",
+    }
     resp = requests.post(
         f"{BASE_URL}/v1/audio/speech",
         headers=HEADERS,
-        json={
-            "model": TTS_MODEL,
-            "voice": TTS_VOICE,
-            "input": text_chunk,
-            "response_format": "mp3",
-        },
+        json=payload,
         timeout=600,
     )
+
+    if resp.status_code == 403 and ACCEPT_LICENSES:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        detail = body.get("detail", body) if isinstance(body, dict) else {}
+        code = detail.get("code") if isinstance(detail, dict) else None
+        models = detail.get("models", []) if isinstance(detail, dict) else []
+        if code == "model_licence_required" and models:
+            print(f"Accepting {len(models)} required model licence(s)...")
+            accept_model_licenses(models)
+            resp = requests.post(
+                f"{BASE_URL}/v1/audio/speech",
+                headers=HEADERS,
+                json=payload,
+                timeout=600,
+            )
+
+    if resp.status_code >= 400:
+        print(f"Speech API error ({resp.status_code}): {resp.text[:500]}")
     resp.raise_for_status()
     with open(out_mp3, "wb") as f:
         f.write(resp.content)
