@@ -1,0 +1,69 @@
+name: Render Topic Audio
+
+on:
+  push:
+    paths:
+      - "topics/*.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  render-audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache VoiceStudio & Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ${{ github.workspace }}/.voicestudio_data
+          key: voicestudio-models-${{ runner.os }}-v1
+
+      - name: Install FFmpeg and Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install requests
+
+      - name: Start VoiceStudio headless container
+        run: |
+          mkdir -p "${{ github.workspace }}/.voicestudio_data" ~/.cache/huggingface
+          docker run -d --name voicestudio \
+            -p 127.0.0.1:3900:3900 \
+            -e OMNIVOICE_API_KEY="ci-local-render-key" \
+            -e OMNIVOICE_DATA_DIR=/app/omnivoice_data \
+            -v "${{ github.workspace }}/.voicestudio_data:/app/omnivoice_data" \
+            -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+            ghcr.io/debpalash/voicestudio:stable
+
+      - name: Render pending topics/*.txt to rendered_audio/*.mp3
+        env:
+          OMNIVOICE_API_KEY: "ci-local-render-key"
+          VOICESTUDIO_MODEL: "omnivoice"
+          VOICESTUDIO_VOICE: "default"
+        run: |
+          python scripts/batch_render.py
+
+      - name: Stop container & print logs if failed
+        if: always()
+        run: |
+          docker logs --tail 50 voicestudio || true
+          docker rm -f voicestudio || true
+
+      - name: Commit rendered audio back to repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rendered_audio/*.mp3
+          if ! git diff --staged --quiet; then
+            git commit -m "Render audio from topics [skip ci]"
+            git push
+          else
+            echo "No new audio files generated."
+          fi
